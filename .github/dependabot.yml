@@ -2,8 +2,6 @@ version: 2
 updates:
   # GitHub Actions versions. Workflows pin to commit SHAs; Dependabot bumps the
   # SHA (and its version comment) in lockstep with the tag's underlying commit.
-  # No application package manifest lives in this repo (skills are docs plus
-  # illustrative reference snippets), so there is no pip/npm ecosystem to track.
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
@@ -15,6 +13,21 @@ updates:
     labels:
       - dependencies
       - github-actions
+    commit-message:
+      prefix: chore
+      include: scope
+
+  - package-ecosystem: pip
+    directory: "/tests"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      python-test-deps:
+        patterns:
+          - "*"
+    labels:
+      - dependencies
     commit-message:
       prefix: chore
       include: scope

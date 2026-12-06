@@ -63,30 +63,71 @@ DATABASE = os.environ["REDSHIFT_DATABASE"]
 PARAMS_PER_ROW = 5
 MAX_PARAMS_PER_STATEMENT = 200
 ROWS_PER_CHUNK = int(
-    os.environ.get("ROWS_PER_CHUNK", MAX_PARAMS_PER_STATEMENT // PARAMS_PER_ROW)
+    os.environ.get("ROWS_PER_CHUNK", str(MAX_PARAMS_PER_STATEMENT // PARAMS_PER_ROW))
 )
-STATEMENT_POLL_TIMEOUT_S = int(os.environ.get("STATEMENT_POLL_TIMEOUT_S", 25))
+STATEMENT_POLL_TIMEOUT_S = int(os.environ.get("STATEMENT_POLL_TIMEOUT_S", "25"))
+
+# Valid year 0001..9999 millisecond epoch bounds so malformed timestamps never
+# overflow Redshift BIGINT.
+MIN_TS_MS = -62_135_596_800_000
+MAX_TS_MS = 253_402_300_799_000
 
 
-def _row_for_op(payload: dict):
+def _sanitize_log(value: object) -> str:
+    return str(value).replace("\r", "\\r").replace("\n", "\\n")[:64]
+
+
+def _reject_json_constant(constant: str):
+    raise ValueError(f"Non-standard JSON constant: {constant}")
+
+
+def _is_valid_record_id(record_id: object) -> bool:
+    if record_id is None or isinstance(record_id, (bool, dict, list)):
+        return False
+    return str(record_id) != ""
+
+
+def _parse_ts_ms(ts_ms: object) -> int | None:
+    if ts_ms is None or isinstance(ts_ms, bool):
+        return None
+    if isinstance(ts_ms, float):
+        if not ts_ms.is_integer():
+            return None
+        val = int(ts_ms)
+    elif isinstance(ts_ms, (int, str)):
+        try:
+            val = int(ts_ms)
+        except ValueError:
+            return None
+    else:
+        return None
+    if not (MIN_TS_MS <= val <= MAX_TS_MS):
+        return None
+    return val
+
+
+def _row_for_op(payload: object):
     """Extract (op, row_dict) from a CDC payload, or None if unprocessable.
 
     Accepts c | u | d. DSQL preview will only ever produce c | d; non-DSQL
     sources may emit u. The downstream INSERT path is identical for c and u
     because both represent "row exists with this state at commit_timestamp".
     """
+    if not isinstance(payload, dict):
+        logger.warning("Skipping non-object payload: %s", type(payload).__name__)
+        return None
     op = payload.get("op")
     if op in ("c", "u"):
         row = payload.get("after")
     elif op == "d":
         row = payload.get("before")
     else:
-        logger.warning("Skipping unknown op: %s", op)
+        logger.warning("Skipping unknown op: %s", _sanitize_log(op))
         return None
-    if not row:
+    if not isinstance(row, dict) or not row:
         # A "d" event with no `before` block has no PK to tombstone with;
         # a "c"/"u" event with no `after` is malformed. Treat both as poison.
-        logger.warning("Skipping op=%s with empty row payload", op)
+        logger.warning("Skipping op=%s with empty or non-object row payload", op)
         return None
     return (op, row)
 
@@ -160,12 +201,13 @@ def lambda_handler(event, context):
     rows = []
     skipped = 0
 
-    for record in event.get("Records", []):
+    records = event.get("Records") if isinstance(event, dict) else None
+    for record in records if isinstance(records, list) else []:
         try:
             raw = base64.b64decode(record["kinesis"]["data"])
-            payload = json.loads(raw)
+            payload = json.loads(raw, parse_constant=_reject_json_constant)
         except (KeyError, TypeError, ValueError, binascii.Error) as e:
-            logger.error("Failed to decode record: %s", e)
+            logger.error("Failed to decode record: %s", _sanitize_log(e))
             skipped += 1
             continue
 
@@ -176,23 +218,25 @@ def lambda_handler(event, context):
         op, row = result
 
         record_id = row.get("id")
-        ts_ms = payload.get("ts_ms")
-        if record_id is None or ts_ms is None:
-            # Skip rows without a PK or commit timestamp rather than
-            # inserting record_id='' or commit_timestamp=1970-01-01.
+        ts_ms = _parse_ts_ms(payload.get("ts_ms"))
+        if not _is_valid_record_id(record_id) or ts_ms is None:
+            # Skip rows without a valid PK or commit timestamp rather than
+            # inserting record_id='' or failing the Redshift batch.
             logger.warning(
-                "Skipping op=%s payload with missing id=%r or ts_ms=%r",
+                "Skipping op=%s payload - valid_id=%s valid_ts=%s",
                 op,
-                record_id,
-                ts_ms,
+                _is_valid_record_id(record_id),
+                ts_ms is not None,
             )
             skipped += 1
             continue
 
-        source = payload.get("source", {})
+        raw_source = payload.get("source")
+        table = raw_source.get("table") if isinstance(raw_source, dict) else None
+        source_table = table if isinstance(table, str) and table else "unknown"
         rows.append(
             {
-                "table": source.get("table", "unknown"),
+                "table": source_table,
                 "op": op,
                 "record_id": record_id,
                 "row": row,

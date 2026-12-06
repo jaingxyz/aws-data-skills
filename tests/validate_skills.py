@@ -23,8 +23,17 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SKILLS = ROOT / "skills"
+FENCE = re.compile(r"```[\s\S]*?```|`[^`\n]+`")
 LINK = re.compile(r"\[[^\]]*\]\(([^)\s#]+)(?:#[^)]*)?\)")
 NAME = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+
+
+def _escape_gha(msg: str) -> str:
+    return msg.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def _strip_code(md_text: str) -> str:
+    return FENCE.sub("", md_text)
 
 
 def frontmatter(text: str) -> dict[str, str] | None:
@@ -47,9 +56,9 @@ def frontmatter(text: str) -> dict[str, str] | None:
     return fields
 
 
-def check_skill(skill_dir: Path) -> list[str]:
+def check_skill(skill_dir: Path, root: Path = ROOT) -> list[str]:
     errs: list[str] = []
-    rel = skill_dir.relative_to(ROOT)
+    rel = skill_dir.relative_to(root)
     skill_md = skill_dir / "SKILL.md"
     if not skill_md.is_file():
         return [f"{rel}: missing SKILL.md"]
@@ -66,24 +75,27 @@ def check_skill(skill_dir: Path) -> list[str]:
         errs.append(f"{rel}/SKILL.md: empty or missing description")
 
     for md in sorted(skill_dir.rglob("*.md")):
-        for target in LINK.findall(md.read_text(encoding="utf-8")):
+        prose = _strip_code(md.read_text(encoding="utf-8"))
+        for target in LINK.findall(prose):
             if re.match(r"^[a-z][a-z0-9+.-]*:", target):  # http:, https:, mailto:
                 continue
             resolved = (md.parent / target).resolve()
             if not resolved.is_relative_to(skill_dir.resolve()):
                 continue  # cross-skill / cross-plugin reference
             if not resolved.exists():
-                errs.append(f"{md.relative_to(ROOT)}: broken link -> {target}")
+                errs.append(f"{md.relative_to(root)}: broken link -> {target}")
 
     for ev in sorted(skill_dir.glob("evals/*.json")):
         try:
             data = json.loads(ev.read_text(encoding="utf-8"))
         except json.JSONDecodeError as e:
-            errs.append(f"{ev.relative_to(ROOT)}: invalid JSON ({e})")
+            errs.append(f"{ev.relative_to(root)}: invalid JSON ({e})")
             continue
         sn = data.get("skill_name") if isinstance(data, dict) else None
         if sn is not None and sn != skill_dir.name:
-            errs.append(f"{ev.relative_to(ROOT)}: skill_name {sn!r} != {skill_dir.name!r}")
+            errs.append(
+                f"{ev.relative_to(root)}: skill_name {sn!r} != {skill_dir.name!r}"
+            )
     return errs
 
 
@@ -94,7 +106,7 @@ def main() -> int:
         return 1
     errors = [e for d in dirs for e in check_skill(d)]
     for e in errors:
-        print(f"::error::{e}" if os.environ.get("GITHUB_ACTIONS") else e)
+        print(f"::error::{_escape_gha(e)}" if os.environ.get("GITHUB_ACTIONS") else e)
     print(f"checked {len(dirs)} skills: {len(errors)} problem(s)")
     return 1 if errors else 0
 

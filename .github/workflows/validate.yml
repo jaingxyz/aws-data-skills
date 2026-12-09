@@ -38,5 +38,8 @@ jobs:
       - name: Run unit + fuzz tests
         run: python -m pytest -q tests
 
+      - name: Coverage-guided fuzz smoke test (Atheris)
+        run: python tests/fuzz_atheris.py -atheris_runs=500
+
       - name: Validate skills
         run: python tests/validate_skills.py

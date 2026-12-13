@@ -29,6 +29,9 @@ jobs:
       - name: Install lint + test deps (hash-pinned)
         run: pip install --require-hashes -r tests/requirements.txt
 
+      - name: Install fuzzing dep (hash-pinned)
+        run: pip install --require-hashes -r tests/requirements-fuzz.txt
+
       - name: Lint Python
         run: ruff check tests/ skills/cdc-streaming-pipeline/reference/lambda-consumer.py --output-format=github
 
